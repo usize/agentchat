@@ -65,18 +65,33 @@ class ChatServer:
         self.session_path = os.path.join("sessions", f"{ts}.log")
         self.session_file = open(self.session_path, "a")
 
-        if self.resume_path:
-            if not os.path.exists(self.resume_path):
-                print(f"Error: resume file not found: {self.resume_path}")
-                sys.exit(1)
-            with open(self.resume_path) as f:
-                for line in f:
-                    line = line.rstrip("\n")
-                    if line:
-                        self.history.append(line)
-                        self.session_file.write(line + "\n")
-            self.session_file.flush()
-            print(f"Resumed {len(self.history)} messages from {self.resume_path}")
+        if self.resume_path is not None:
+            resume_path = self.resume_path
+            if not resume_path:
+                import glob
+                files = sorted(
+                    glob.glob("sessions/*.log"),
+                    key=os.path.getmtime,
+                )
+                files = [f for f in files if os.path.getsize(f) > 0]
+                if not files:
+                    print("No session files found to resume from.")
+                else:
+                    resume_path = files[-1]
+                    print(f"Resuming from most recent session: {resume_path}")
+
+            if resume_path:
+                if not os.path.exists(resume_path):
+                    print(f"Error: resume file not found: {resume_path}")
+                    sys.exit(1)
+                with open(resume_path) as f:
+                    for line in f:
+                        line = line.rstrip("\n")
+                        if line:
+                            self.history.append(line)
+                            self.session_file.write(line + "\n")
+                self.session_file.flush()
+                print(f"Resumed {len(self.history)} messages from {resume_path}")
 
     def _log(self, message):
         if self.session_file:
@@ -703,7 +718,7 @@ def main():
     # server
     p_srv = sub.add_parser("server", help="Run the chat server")
     p_srv.add_argument("--port", type=int, default=9000)
-    p_srv.add_argument("--resume", metavar="PATH", help="Resume from a session log")
+    p_srv.add_argument("--resume", nargs="?", const="", metavar="PATH", help="Resume from a session log (defaults to most recent)")
 
     # join (human client)
     p_join = sub.add_parser("join", help="Join as a human")
