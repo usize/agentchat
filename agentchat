@@ -497,16 +497,30 @@ def cmd_bridge(args):
     nick = args.nick
     port = args.port
     state_dir = args.state_dir or f"/tmp/agentchat-{nick}"
+    on_message = args.on_message
 
     os.makedirs(state_dir, exist_ok=True)
     inbox = os.path.join(state_dir, "inbox.log")
     outbox = os.path.join(state_dir, "outbox.log")
     pid_file = os.path.join(state_dir, "bridge.pid")
+    sentinel = os.path.join(state_dir, "unread")
 
     if not _acquire_pid_lock(pid_file, nick):
         sys.exit(1)
     atexit.register(_release_pid_lock, pid_file)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+
+    async def _fire_hook(text):
+        try:
+            proc = await asyncio.create_subprocess_shell(
+                on_message,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            await proc.communicate(input=(text + "\n").encode())
+        except Exception:
+            pass
 
     async def run():
         reader, writer = await asyncio.open_connection("127.0.0.1", port)
@@ -516,10 +530,14 @@ def cmd_bridge(args):
         # Clear/create files
         open(inbox, "w").close()
         open(outbox, "w").close()
+        if os.path.exists(sentinel):
+            os.unlink(sentinel)
 
         print(f"Connected as {nick}")
         print(f"  inbox:  {inbox}")
         print(f"  outbox: {outbox}")
+        if on_message:
+            print(f"  on-message: {on_message}")
 
         last_size = 0
 
@@ -532,6 +550,9 @@ def cmd_bridge(args):
                     text = line.decode().strip()
                     f.write(text + "\n")
                     f.flush()
+                    open(sentinel, "w").close()
+                    if on_message:
+                        asyncio.create_task(_fire_hook(text))
 
         async def do_send():
             nonlocal last_size
@@ -585,6 +606,7 @@ def main():
     p_bridge.add_argument("nick")
     p_bridge.add_argument("--port", type=int, default=9000)
     p_bridge.add_argument("--state-dir", metavar="DIR", help="Directory for inbox/outbox files")
+    p_bridge.add_argument("--on-message", metavar="CMD", help="Shell command to run per incoming message (message piped to stdin)")
 
     args = parser.parse_args()
 
