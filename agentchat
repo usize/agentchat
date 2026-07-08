@@ -53,6 +53,7 @@ class ChatServer:
     def __init__(self, port, resume_path=None):
         self.port = port
         self.clients = {}  # writer -> nick
+        self.afk_statuses = {}  # nick -> reason
         self.history = deque()
         self.session_file = None
         self.resume_path = resume_path
@@ -124,9 +125,68 @@ class ChatServer:
                         await writer.drain()
                 else:
                     ts = datetime.now().strftime("%H:%M:%S")
-                    msg = f"[{ts}] {nick}: {text}"
-                    print(msg)
-                    await self.broadcast(msg, exclude=writer)
+
+                    if text.startswith("/") and len(text) > 1:
+                        parts = text.split(maxsplit=1)
+                        cmd = parts[0].lower()
+                        arg = parts[1] if len(parts) > 1 else ""
+
+                        if cmd == "/afk":
+                            reason = arg or "away"
+                            self.afk_statuses[nick] = reason
+                            msg = f"[{ts}] * {nick} is now afk ({reason})"
+                            await self.broadcast(msg)
+                            print(msg)
+                        elif cmd == "/back":
+                            self.afk_statuses.pop(nick, None)
+                            msg = f"[{ts}] * {nick} is back"
+                            await self.broadcast(msg)
+                            print(msg)
+                        elif cmd == "/me":
+                            if arg:
+                                msg = f"[{ts}] * {nick} {arg}"
+                                await self.broadcast(msg)
+                                print(msg)
+                        elif cmd == "/nick":
+                            new_nick = arg.strip()
+                            if new_nick and new_nick not in self.clients.values():
+                                old = nick
+                                self.afk_statuses.pop(old, None)
+                                nick = new_nick
+                                self.clients[writer] = nick
+                                msg = f"[{ts}] * {old} is now known as {nick}"
+                                await self.broadcast(msg)
+                                print(msg)
+                            elif new_nick in self.clients.values():
+                                writer.write(f"[{ts}] * nick '{new_nick}' is taken\n".encode())
+                                await writer.drain()
+                        elif cmd == "/who":
+                            users = sorted(self.clients.values())
+                            nicks_with_status = []
+                            for u in users:
+                                if u in self.afk_statuses:
+                                    nicks_with_status.append(f"{u} (afk)")
+                                else:
+                                    nicks_with_status.append(u)
+                            msg = f"[{ts}] * connected ({len(users)}): {', '.join(nicks_with_status)}"
+                            writer.write((msg + "\n").encode())
+                            await writer.drain()
+                        elif cmd == "/help":
+                            cmds = "/afk [reason], /back, /me <action>, /nick <name>, /who, /help"
+                            writer.write(f"[{ts}] * commands: {cmds}\n".encode())
+                            await writer.drain()
+                        else:
+                            writer.write(f"[{ts}] * unknown command: {cmd}\n".encode())
+                            await writer.drain()
+                    else:
+                        if nick in self.afk_statuses:
+                            self.afk_statuses.pop(nick, None)
+                            back_msg = f"[{ts}] * {nick} is back"
+                            await self.broadcast(back_msg)
+                            print(back_msg)
+                        msg = f"[{ts}] {nick}: {text}"
+                        print(msg)
+                        await self.broadcast(msg, exclude=writer)
         except (ConnectionResetError, BrokenPipeError):
             pass
         except Exception as e:
