@@ -207,8 +207,26 @@ class ChatServer:
         )
         print(f"Chat server on 127.0.0.1:{self.port}")
         print(f"Session log: {self.session_path}")
+
+        loop = asyncio.get_running_loop()
+        stop_event = asyncio.Event()
+
+        def _signal_handler():
+            stop_event.set()
+
+        loop.add_signal_handler(signal.SIGTERM, _signal_handler)
+        loop.add_signal_handler(signal.SIGINT, _signal_handler)
+
         async with server:
-            await server.serve_forever()
+            await stop_event.wait()
+
+        ts = datetime.now().strftime("%H:%M:%S")
+        await self.broadcast(f"[{ts}] * server shutting down")
+        if self.session_file:
+            self.session_file.flush()
+            self.session_file.close()
+            print(f"Session saved to {self.session_path}")
+        print("Server stopped.")
 
 
 def cmd_server(args):
