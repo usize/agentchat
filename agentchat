@@ -13,8 +13,10 @@ import hashlib
 import os
 import socket
 import sys
+import termios
 import threading
 import time
+import tty
 from collections import deque
 from datetime import datetime
 
@@ -157,7 +159,6 @@ def cmd_server(args):
 def cmd_join(args):
     nick = args.nick
     port = args.port
-    my_color = color_for_nick(nick)
 
     sock = socket.socket()
     try:
@@ -167,11 +168,13 @@ def cmd_join(args):
         sys.exit(1)
     sock.sendall(f"NICK {nick}\n".encode())
 
-    last_author = [None]  # mutable for closure
+    last_author = [None]
+    input_buf = []
+    lock = threading.Lock()
+    fd = sys.stdin.fileno()
+    old_term = termios.tcgetattr(fd)
 
     def parse_author(line):
-        """Extract the author from a chat line, or None for system messages."""
-        # Format: [HH:MM:SS] nick: message  or  [HH:MM:SS] * nick joined/left
         if "] * " in line:
             return "*"
         bracket_end = line.find("] ")
@@ -184,7 +187,6 @@ def cmd_join(args):
         return rest[:colon]
 
     def format_line(line):
-        """Apply ANSI color to a chat line."""
         if line in ("--- recent ---", "--- live ---"):
             return f"{DIM}{line}{RESET}"
         if "] * " in line:
@@ -198,12 +200,31 @@ def cmd_join(args):
             return f"{DIM}{ts_part}{RESET}{c}{rest}{RESET}"
         return line
 
+    def redraw_prompt():
+        text = "".join(input_buf)
+        sys.stdout.write(f"\r\033[2K{DIM}>{RESET} {text}")
+        sys.stdout.flush()
+
+    def emit(line):
+        """Print a chat line above the input prompt."""
+        author = parse_author(line)
+        separator = line in ("--- recent ---", "--- live ---")
+        sys.stdout.write("\r\033[2K")
+        if not separator and last_author[0] is not None and author != last_author[0]:
+            sys.stdout.write("\n")
+        sys.stdout.write(f"{format_line(line)}\n")
+        if not separator:
+            last_author[0] = author
+        redraw_prompt()
+
     def recv():
         buf = b""
         while True:
             data = sock.recv(4096)
             if not data:
-                print("\nDisconnected.")
+                with lock:
+                    sys.stdout.write("\r\033[2K\nDisconnected.\n")
+                    sys.stdout.flush()
                 return
             buf += data
             while b"\n" in buf:
@@ -211,40 +232,58 @@ def cmd_join(args):
                 line = raw.decode().strip()
                 if not line:
                     continue
-
-                author = parse_author(line)
-                separator = line in ("--- recent ---", "--- live ---")
-
-                # Blank line between different authors for visual breathing room
-                if not separator and last_author[0] is not None and author != last_author[0]:
-                    sys.stdout.write("\n")
-
-                sys.stdout.write(f"\r{format_line(line)}\n")
-                sys.stdout.flush()
-
-                if not separator:
-                    last_author[0] = author
+                with lock:
+                    emit(line)
 
     t = threading.Thread(target=recv, daemon=True)
     t.start()
 
     try:
+        tty.setcbreak(fd)
+        redraw_prompt()
         while True:
-            line = input()
-            if line:
-                ts = datetime.now().strftime("%H:%M:%S")
-                formatted = f"[{ts}] {nick}: {line}"
-
-                # Spacing between different authors
-                if last_author[0] is not None and last_author[0] != nick:
-                    sys.stdout.write("\n")
-
-                sys.stdout.write(f"\r{format_line(formatted)}\n")
-                sys.stdout.flush()
-                last_author[0] = nick
-                sock.sendall((line + "\n").encode())
+            ch = sys.stdin.read(1)
+            if not ch or ch == "\x04":  # Ctrl-D
+                break
+            if ch == "\x03":  # Ctrl-C
+                break
+            if ch in ("\r", "\n"):
+                line = "".join(input_buf)
+                input_buf.clear()
+                if line:
+                    with lock:
+                        ts = datetime.now().strftime("%H:%M:%S")
+                        emit(f"[{ts}] {nick}: {line}")
+                    sock.sendall((line + "\n").encode())
+                else:
+                    with lock:
+                        redraw_prompt()
+            elif ch in ("\x7f", "\x08"):  # Backspace
+                if input_buf:
+                    input_buf.pop()
+                    with lock:
+                        redraw_prompt()
+            elif ch == "\x15":  # Ctrl-U: clear line
+                input_buf.clear()
+                with lock:
+                    redraw_prompt()
+            elif ch == "\x17":  # Ctrl-W: delete word
+                while input_buf and input_buf[-1] == " ":
+                    input_buf.pop()
+                while input_buf and input_buf[-1] != " ":
+                    input_buf.pop()
+                with lock:
+                    redraw_prompt()
+            elif ch >= " ":
+                input_buf.append(ch)
+                with lock:
+                    redraw_prompt()
     except (EOFError, KeyboardInterrupt):
-        print()
+        pass
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old_term)
+        sys.stdout.write("\r\033[2K\n")
+        sys.stdout.flush()
     sock.close()
 
 
