@@ -253,9 +253,14 @@ class ChatServer:
 
         async with server:
             await stop_event.wait()
+            ts = datetime.now().strftime("%H:%M:%S")
+            await self.broadcast(f"[{ts}] * server shutting down")
+            for w in list(self.clients):
+                try:
+                    w.close()
+                except Exception:
+                    pass
 
-        ts = datetime.now().strftime("%H:%M:%S")
-        await self.broadcast(f"[{ts}] * server shutting down")
         if self.session_file:
             self.session_file.flush()
             self.session_file.close()
@@ -575,57 +580,84 @@ def cmd_bridge(args):
             pass
 
     async def run():
-        reader, writer = await asyncio.open_connection("127.0.0.1", port)
-        writer.write(f"NICK {nick}\n".encode())
-        await writer.drain()
+        first_connect = True
+        while True:
+            try:
+                reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            except ConnectionRefusedError:
+                if first_connect:
+                    print(f"Could not connect to 127.0.0.1:{port}")
+                    sys.exit(1)
+                print("Connection refused, retrying in 3s...")
+                await asyncio.sleep(3)
+                continue
 
-        # Clear/create files
-        open(inbox, "w").close()
-        open(outbox, "w").close()
-        if os.path.exists(sentinel):
-            os.unlink(sentinel)
+            writer.write(f"NICK {nick}\n".encode())
+            await writer.drain()
 
-        print(f"Connected as {nick}")
-        print(f"  inbox:  {inbox}")
-        print(f"  outbox: {outbox}")
-        if on_message:
-            print(f"  on-message: {on_message}")
+            if first_connect:
+                open(inbox, "w").close()
+                open(outbox, "w").close()
+                if os.path.exists(sentinel):
+                    os.unlink(sentinel)
+                first_connect = False
+                print(f"Connected as {nick}")
+                print(f"  inbox:  {inbox}")
+                print(f"  outbox: {outbox}")
+                if on_message:
+                    print(f"  on-message: {on_message}")
+            else:
+                open(inbox, "w").close()
+                print(f"Reconnected as {nick}")
 
-        last_size = 0
+            last_size = 0
 
-        async def do_recv():
-            with open(inbox, "a") as f:
+            async def do_recv():
+                with open(inbox, "a") as f:
+                    while True:
+                        line = await reader.readline()
+                        if not line:
+                            break
+                        text = line.decode().strip()
+                        f.write(text + "\n")
+                        f.flush()
+                        open(sentinel, "w").close()
+                        if on_message:
+                            asyncio.create_task(_fire_hook(text))
+
+            async def do_send():
+                nonlocal last_size
                 while True:
-                    line = await reader.readline()
-                    if not line:
-                        break
-                    text = line.decode().strip()
-                    f.write(text + "\n")
-                    f.flush()
-                    open(sentinel, "w").close()
-                    if on_message:
-                        asyncio.create_task(_fire_hook(text))
+                    await asyncio.sleep(0.3)
+                    try:
+                        size = os.path.getsize(outbox)
+                        if size > last_size:
+                            with open(outbox, "r") as f:
+                                f.seek(last_size)
+                                new_data = f.read()
+                            last_size = size
+                            for line in new_data.strip().splitlines():
+                                line = line.strip()
+                                if line:
+                                    writer.write((line + "\n").encode())
+                                    await writer.drain()
+                    except Exception:
+                        pass
 
-        async def do_send():
-            nonlocal last_size
-            while True:
-                await asyncio.sleep(0.3)
-                try:
-                    size = os.path.getsize(outbox)
-                    if size > last_size:
-                        with open(outbox, "r") as f:
-                            f.seek(last_size)
-                            new_data = f.read()
-                        last_size = size
-                        for line in new_data.strip().splitlines():
-                            line = line.strip()
-                            if line:
-                                writer.write((line + "\n").encode())
-                                await writer.drain()
-                except Exception:
-                    pass
-
-        await asyncio.gather(do_recv(), do_send())
+            recv_task = asyncio.create_task(do_recv())
+            send_task = asyncio.create_task(do_send())
+            done, pending = await asyncio.wait(
+                {recv_task, send_task}, return_when=asyncio.FIRST_COMPLETED
+            )
+            for task in pending:
+                task.cancel()
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except Exception:
+                pass
+            print("Connection lost, reconnecting in 3s...")
+            await asyncio.sleep(3)
 
     try:
         asyncio.run(run())
