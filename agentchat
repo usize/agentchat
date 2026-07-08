@@ -190,7 +190,7 @@ class ChatServer:
                             writer.write((msg + "\n").encode())
                             await writer.drain()
                         elif cmd == "/help":
-                            cmds = "/afk [reason], /back, /me <action>, /nick <name>, /who, /board <write|clear|show>, /help"
+                            cmds = "/afk [reason], /back, /me <action>, /nick <name>, /who, /board <write|set|delete|clear|show>, /help"
                             writer.write(f"[{ts}] * commands: {cmds}\n".encode())
                             await writer.drain()
                         elif cmd == "/board":
@@ -206,6 +206,31 @@ class ChatServer:
                                 await self._broadcast_whiteboard(ts)
                             elif sub_cmd == "show":
                                 await self._send_whiteboard(writer, ts)
+                            elif sub_cmd == "set":
+                                set_parts = sub_arg.split(maxsplit=1)
+                                if len(set_parts) == 2 and set_parts[0].isdigit():
+                                    idx = int(set_parts[0]) - 1
+                                    if 0 <= idx < len(self.whiteboard):
+                                        self.whiteboard[idx] = set_parts[1]
+                                        await self._broadcast_whiteboard(ts)
+                                    else:
+                                        writer.write(f"[{ts}] * line {set_parts[0]} out of range (board has {len(self.whiteboard)} lines)\n".encode())
+                                        await writer.drain()
+                                else:
+                                    writer.write(f"[{ts}] * usage: /board set <line> <text>\n".encode())
+                                    await writer.drain()
+                            elif sub_cmd == "delete":
+                                if sub_arg.isdigit():
+                                    idx = int(sub_arg) - 1
+                                    if 0 <= idx < len(self.whiteboard):
+                                        del self.whiteboard[idx]
+                                        await self._broadcast_whiteboard(ts)
+                                    else:
+                                        writer.write(f"[{ts}] * line {sub_arg} out of range (board has {len(self.whiteboard)} lines)\n".encode())
+                                        await writer.drain()
+                                else:
+                                    writer.write(f"[{ts}] * usage: /board delete <line>\n".encode())
+                                    await writer.drain()
                             else:
                                 writer.write(f"[{ts}] * usage: /board <write <text>|clear|show>\n".encode())
                                 await writer.drain()
