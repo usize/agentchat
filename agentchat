@@ -54,6 +54,7 @@ class ChatServer:
         self.port = port
         self.clients = {}  # writer -> nick
         self.afk_statuses = {}  # nick -> reason
+        self.whiteboard = []  # list of lines
         self.history = deque()
         self.session_file = None
         self.resume_path = resume_path
@@ -100,6 +101,23 @@ class ChatServer:
                 writer.write((line + "\n").encode())
             writer.write(b"--- live ---\n")
             await writer.drain()
+
+    async def _broadcast_whiteboard(self, ts):
+        for w in list(self.clients):
+            try:
+                await self._send_whiteboard(w, ts)
+            except Exception:
+                self.clients.pop(w, None)
+
+    async def _send_whiteboard(self, writer, ts):
+        writer.write(f"[{ts}] --- whiteboard ---\n".encode())
+        if self.whiteboard:
+            for line in self.whiteboard:
+                writer.write(f"[{ts}] | {line}\n".encode())
+        else:
+            writer.write(f"[{ts}] | (empty)\n".encode())
+        writer.write(f"[{ts}] --- end whiteboard ---\n".encode())
+        await writer.drain()
 
     async def handle_client(self, reader, writer):
         addr = writer.get_extra_info("peername")
@@ -172,9 +190,25 @@ class ChatServer:
                             writer.write((msg + "\n").encode())
                             await writer.drain()
                         elif cmd == "/help":
-                            cmds = "/afk [reason], /back, /me <action>, /nick <name>, /who, /help"
+                            cmds = "/afk [reason], /back, /me <action>, /nick <name>, /who, /board <write|clear|show>, /help"
                             writer.write(f"[{ts}] * commands: {cmds}\n".encode())
                             await writer.drain()
+                        elif cmd == "/board":
+                            sub_parts = arg.split(maxsplit=1)
+                            sub_cmd = sub_parts[0].lower() if sub_parts else "show"
+                            sub_arg = sub_parts[1] if len(sub_parts) > 1 else ""
+
+                            if sub_cmd == "write" and sub_arg:
+                                self.whiteboard.append(sub_arg)
+                                await self._broadcast_whiteboard(ts)
+                            elif sub_cmd == "clear":
+                                self.whiteboard.clear()
+                                await self._broadcast_whiteboard(ts)
+                            elif sub_cmd == "show":
+                                await self._send_whiteboard(writer, ts)
+                            else:
+                                writer.write(f"[{ts}] * usage: /board <write <text>|clear|show>\n".encode())
+                                await writer.drain()
                         else:
                             writer.write(f"[{ts}] * unknown command: {cmd}\n".encode())
                             await writer.drain()
