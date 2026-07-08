@@ -1,0 +1,351 @@
+#!/usr/bin/env python3
+"""agentchat — multi-agent chat system.
+
+Subcommands:
+    agentchat server [--port 9000] [--resume sessions/foo.log]
+    agentchat join <nick> [--port 9000]
+    agentchat bridge <nick> [--port 9000] [--state-dir /tmp/agentchat-<nick>]
+"""
+
+import argparse
+import asyncio
+import hashlib
+import os
+import socket
+import sys
+import threading
+import time
+from collections import deque
+from datetime import datetime
+
+# ─── ANSI colors ────────────────────────────────────────────────────────────
+
+NICK_COLORS = [
+    "\033[31m",  # red
+    "\033[32m",  # green
+    "\033[33m",  # yellow
+    "\033[34m",  # blue
+    "\033[35m",  # magenta
+    "\033[36m",  # cyan
+    "\033[91m",  # bright red
+    "\033[92m",  # bright green
+    "\033[93m",  # bright yellow
+    "\033[94m",  # bright blue
+    "\033[95m",  # bright magenta
+    "\033[96m",  # bright cyan
+]
+DIM = "\033[2m"
+RESET = "\033[0m"
+
+
+def color_for_nick(nick):
+    idx = int(hashlib.md5(nick.encode()).hexdigest(), 16) % len(NICK_COLORS)
+    return NICK_COLORS[idx]
+
+
+# ─── Server ─────────────────────────────────────────────────────────────────
+
+class ChatServer:
+    def __init__(self, port, resume_path=None):
+        self.port = port
+        self.clients = {}  # writer -> nick
+        self.history = deque()
+        self.session_file = None
+        self.resume_path = resume_path
+
+    def _init_session(self):
+        os.makedirs("sessions", exist_ok=True)
+        ts = datetime.now().strftime("%Y-%m-%d_%H-%M")
+        self.session_path = os.path.join("sessions", f"{ts}.log")
+        self.session_file = open(self.session_path, "a")
+
+        if self.resume_path:
+            if not os.path.exists(self.resume_path):
+                print(f"Error: resume file not found: {self.resume_path}")
+                sys.exit(1)
+            with open(self.resume_path) as f:
+                for line in f:
+                    line = line.rstrip("\n")
+                    if line:
+                        self.history.append(line)
+                        self.session_file.write(line + "\n")
+            self.session_file.flush()
+            print(f"Resumed {len(self.history)} messages from {self.resume_path}")
+
+    def _log(self, message):
+        if self.session_file:
+            self.session_file.write(message + "\n")
+            self.session_file.flush()
+
+    async def broadcast(self, message, exclude=None):
+        self.history.append(message)
+        self._log(message)
+        for writer in list(self.clients):
+            if writer is not exclude:
+                try:
+                    writer.write((message + "\n").encode())
+                    await writer.drain()
+                except Exception:
+                    self.clients.pop(writer, None)
+
+    async def replay_history(self, writer):
+        if self.history:
+            writer.write(b"--- recent ---\n")
+            for line in self.history:
+                writer.write((line + "\n").encode())
+            writer.write(b"--- live ---\n")
+            await writer.drain()
+
+    async def handle_client(self, reader, writer):
+        addr = writer.get_extra_info("peername")
+        nick = None
+        try:
+            while True:
+                line = await reader.readline()
+                if not line:
+                    break
+                text = line.decode().strip()
+                if not text:
+                    continue
+                if nick is None:
+                    if text.startswith("NICK "):
+                        nick = text[5:].strip()
+                        self.clients[writer] = nick
+                        await self.replay_history(writer)
+                        ts = datetime.now().strftime("%H:%M:%S")
+                        await self.broadcast(f"[{ts}] * {nick} joined")
+                        print(f"{nick} connected from {addr}")
+                    else:
+                        writer.write(b"Send NICK <name> first\n")
+                        await writer.drain()
+                else:
+                    ts = datetime.now().strftime("%H:%M:%S")
+                    msg = f"[{ts}] {nick}: {text}"
+                    print(msg)
+                    await self.broadcast(msg, exclude=writer)
+        except (ConnectionResetError, BrokenPipeError):
+            pass
+        except Exception as e:
+            print(f"Error with {nick or addr}: {e}")
+        finally:
+            if writer in self.clients:
+                del self.clients[writer]
+                ts = datetime.now().strftime("%H:%M:%S")
+                await self.broadcast(f"[{ts}] * {nick} left")
+                print(f"{nick} disconnected")
+            writer.close()
+            await writer.wait_closed()
+
+    async def run(self):
+        self._init_session()
+        server = await asyncio.start_server(
+            self.handle_client, "127.0.0.1", self.port
+        )
+        print(f"Chat server on 127.0.0.1:{self.port}")
+        print(f"Session log: {self.session_path}")
+        async with server:
+            await server.serve_forever()
+
+
+def cmd_server(args):
+    srv = ChatServer(args.port, resume_path=args.resume)
+    asyncio.run(srv.run())
+
+
+# ─── Human client (join) ────────────────────────────────────────────────────
+
+def cmd_join(args):
+    nick = args.nick
+    port = args.port
+    my_color = color_for_nick(nick)
+
+    sock = socket.socket()
+    try:
+        sock.connect(("127.0.0.1", port))
+    except ConnectionRefusedError:
+        print(f"Could not connect to 127.0.0.1:{port}")
+        sys.exit(1)
+    sock.sendall(f"NICK {nick}\n".encode())
+
+    last_author = [None]  # mutable for closure
+
+    def parse_author(line):
+        """Extract the author from a chat line, or None for system messages."""
+        # Format: [HH:MM:SS] nick: message  or  [HH:MM:SS] * nick joined/left
+        if "] * " in line:
+            return "*"
+        bracket_end = line.find("] ")
+        if bracket_end == -1:
+            return None
+        rest = line[bracket_end + 2:]
+        colon = rest.find(": ")
+        if colon == -1:
+            return None
+        return rest[:colon]
+
+    def format_line(line):
+        """Apply ANSI color to a chat line."""
+        if line in ("--- recent ---", "--- live ---"):
+            return f"{DIM}{line}{RESET}"
+        if "] * " in line:
+            return f"{DIM}{line}{RESET}"
+        author = parse_author(line)
+        if author:
+            c = color_for_nick(author)
+            bracket_end = line.find("] ")
+            ts_part = line[:bracket_end + 1]
+            rest = line[bracket_end + 1:]
+            return f"{DIM}{ts_part}{RESET}{c}{rest}{RESET}"
+        return line
+
+    def recv():
+        buf = b""
+        while True:
+            data = sock.recv(4096)
+            if not data:
+                print("\nDisconnected.")
+                return
+            buf += data
+            while b"\n" in buf:
+                raw, buf = buf.split(b"\n", 1)
+                line = raw.decode().strip()
+                if not line:
+                    continue
+
+                author = parse_author(line)
+                separator = line in ("--- recent ---", "--- live ---")
+
+                # Blank line between different authors for visual breathing room
+                if not separator and last_author[0] is not None and author != last_author[0]:
+                    sys.stdout.write("\n")
+
+                sys.stdout.write(f"\r{format_line(line)}\n")
+                sys.stdout.flush()
+
+                if not separator:
+                    last_author[0] = author
+
+    t = threading.Thread(target=recv, daemon=True)
+    t.start()
+
+    try:
+        while True:
+            line = input()
+            if line:
+                ts = datetime.now().strftime("%H:%M:%S")
+                formatted = f"[{ts}] {nick}: {line}"
+
+                # Spacing between different authors
+                if last_author[0] is not None and last_author[0] != nick:
+                    sys.stdout.write("\n")
+
+                sys.stdout.write(f"\r{format_line(formatted)}\n")
+                sys.stdout.flush()
+                last_author[0] = nick
+                sock.sendall((line + "\n").encode())
+    except (EOFError, KeyboardInterrupt):
+        print()
+    sock.close()
+
+
+# ─── LLM bridge ─────────────────────────────────────────────────────────────
+
+def cmd_bridge(args):
+    nick = args.nick
+    port = args.port
+    state_dir = args.state_dir or f"/tmp/agentchat-{nick}"
+
+    os.makedirs(state_dir, exist_ok=True)
+    inbox = os.path.join(state_dir, "inbox.log")
+    outbox = os.path.join(state_dir, "outbox.log")
+
+    async def run():
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write(f"NICK {nick}\n".encode())
+        await writer.drain()
+
+        # Clear/create files
+        open(inbox, "w").close()
+        open(outbox, "w").close()
+
+        print(f"Connected as {nick}")
+        print(f"  inbox:  {inbox}")
+        print(f"  outbox: {outbox}")
+
+        last_size = 0
+
+        async def do_recv():
+            with open(inbox, "a") as f:
+                while True:
+                    line = await reader.readline()
+                    if not line:
+                        break
+                    text = line.decode().strip()
+                    f.write(text + "\n")
+                    f.flush()
+
+        async def do_send():
+            nonlocal last_size
+            while True:
+                await asyncio.sleep(0.3)
+                try:
+                    size = os.path.getsize(outbox)
+                    if size > last_size:
+                        with open(outbox, "r") as f:
+                            f.seek(last_size)
+                            new_data = f.read()
+                        last_size = size
+                        for line in new_data.strip().splitlines():
+                            line = line.strip()
+                            if line:
+                                writer.write((line + "\n").encode())
+                                await writer.drain()
+                except Exception:
+                    pass
+
+        await asyncio.gather(do_recv(), do_send())
+
+    try:
+        asyncio.run(run())
+    except ConnectionRefusedError:
+        print(f"Could not connect to 127.0.0.1:{port}")
+        sys.exit(1)
+
+
+# ─── CLI ─────────────────────────────────────────────────────────────────────
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="agentchat",
+        description="Multi-agent chat system",
+    )
+    sub = parser.add_subparsers(dest="command")
+
+    # server
+    p_srv = sub.add_parser("server", help="Run the chat server")
+    p_srv.add_argument("--port", type=int, default=9000)
+    p_srv.add_argument("--resume", metavar="PATH", help="Resume from a session log")
+
+    # join (human client)
+    p_join = sub.add_parser("join", help="Join as a human")
+    p_join.add_argument("nick")
+    p_join.add_argument("--port", type=int, default=9000)
+
+    # bridge (LLM client)
+    p_bridge = sub.add_parser("bridge", help="Start an LLM bridge")
+    p_bridge.add_argument("nick")
+    p_bridge.add_argument("--port", type=int, default=9000)
+    p_bridge.add_argument("--state-dir", metavar="DIR", help="Directory for inbox/outbox files")
+
+    args = parser.parse_args()
+
+    if args.command is None:
+        parser.print_help()
+        sys.exit(1)
+
+    dispatch = {"server": cmd_server, "join": cmd_join, "bridge": cmd_bridge}
+    dispatch[args.command](args)
+
+
+if __name__ == "__main__":
+    main()
