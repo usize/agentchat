@@ -170,6 +170,10 @@ def cmd_join(args):
 
     last_author = [None]
     input_buf = []
+    cursor_pos = [0]  # position within input_buf
+    input_history = []
+    history_idx = [0]  # points past end when not browsing
+    saved_buf = [None]  # saves current input when browsing history
     lock = threading.Lock()
     fd = sys.stdin.fileno()
     old_term = termios.tcgetattr(fd)
@@ -200,22 +204,40 @@ def cmd_join(args):
             return f"{DIM}{ts_part}{RESET}{c}{rest}{RESET}"
         return line
 
-    def redraw_prompt():
+    def clear_prompt():
+        """Erase the prompt line(s), handling wraps."""
+        try:
+            cols = os.get_terminal_size().columns
+        except OSError:
+            cols = 80
+        prompt_len = len(input_buf) + 2  # "> " prefix
+        extra = max(0, (prompt_len - 1) // cols)
+        if extra > 0:
+            sys.stdout.write(f"\033[{extra}A")
+        sys.stdout.write("\r\033[J")
+
+    def show_prompt():
         text = "".join(input_buf)
-        sys.stdout.write(f"\r\033[2K{DIM}>{RESET} {text}")
+        sys.stdout.write(f"{DIM}>{RESET} {text}")
+        # Move cursor to correct position if not at end
+        trail = len(input_buf) - cursor_pos[0]
+        if trail > 0:
+            sys.stdout.write(f"\033[{trail}D")
         sys.stdout.flush()
 
-    def emit(line):
-        """Print a chat line above the input prompt."""
+    def redraw_prompt():
+        clear_prompt()
+        show_prompt()
+
+    def print_line(line):
+        """Print a chat line (no prompt management)."""
         author = parse_author(line)
         separator = line in ("--- recent ---", "--- live ---")
-        sys.stdout.write("\r\033[2K")
         if not separator and last_author[0] is not None and author != last_author[0]:
             sys.stdout.write("\n")
         sys.stdout.write(f"{format_line(line)}\n")
         if not separator:
             last_author[0] = author
-        redraw_prompt()
 
     def recv():
         buf = b""
@@ -223,66 +245,146 @@ def cmd_join(args):
             data = sock.recv(4096)
             if not data:
                 with lock:
-                    sys.stdout.write("\r\033[2K\nDisconnected.\n")
+                    clear_prompt()
+                    sys.stdout.write("Disconnected.\n")
                     sys.stdout.flush()
                 return
             buf += data
-            while b"\n" in buf:
-                raw, buf = buf.split(b"\n", 1)
-                line = raw.decode().strip()
-                if not line:
-                    continue
-                with lock:
-                    emit(line)
+            with lock:
+                clear_prompt()
+                while b"\n" in buf:
+                    raw, buf = buf.split(b"\n", 1)
+                    line = raw.decode().strip()
+                    if not line:
+                        continue
+                    print_line(line)
+                show_prompt()
 
     t = threading.Thread(target=recv, daemon=True)
     t.start()
 
+    def read_key():
+        """Read a keypress, decoding escape sequences."""
+        ch = sys.stdin.read(1)
+        if ch != "\x1b":
+            return ch
+        # Escape sequence — read next char
+        ch2 = sys.stdin.read(1)
+        if ch2 != "[":
+            return ch  # bare ESC
+        ch3 = sys.stdin.read(1)
+        return {"A": "UP", "B": "DOWN", "C": "RIGHT", "D": "LEFT",
+                "H": "HOME", "F": "END", "3": "DELETE"}.get(ch3, "")
+
     try:
         tty.setcbreak(fd)
-        redraw_prompt()
+        show_prompt()
         while True:
-            ch = sys.stdin.read(1)
-            if not ch or ch == "\x04":  # Ctrl-D
+            key = read_key()
+            if not key or key == "\x04":  # Ctrl-D
                 break
-            if ch == "\x03":  # Ctrl-C
+            if key == "\x03":  # Ctrl-C
                 break
-            if ch in ("\r", "\n"):
-                line = "".join(input_buf)
-                input_buf.clear()
-                if line:
-                    with lock:
+            if key in ("\r", "\n"):
+                with lock:
+                    line = "".join(input_buf)
+                    input_buf.clear()
+                    cursor_pos[0] = 0
+                    if line:
+                        input_history.append(line)
+                        clear_prompt()
                         ts = datetime.now().strftime("%H:%M:%S")
-                        emit(f"[{ts}] {nick}: {line}")
+                        print_line(f"[{ts}] {nick}: {line}")
+                    history_idx[0] = len(input_history)
+                    saved_buf[0] = None
+                    show_prompt()
+                if line:
                     sock.sendall((line + "\n").encode())
-                else:
-                    with lock:
-                        redraw_prompt()
-            elif ch in ("\x7f", "\x08"):  # Backspace
-                if input_buf:
-                    input_buf.pop()
-                    with lock:
-                        redraw_prompt()
-            elif ch == "\x15":  # Ctrl-U: clear line
-                input_buf.clear()
+            elif key in ("\x7f", "\x08"):  # Backspace
                 with lock:
+                    if cursor_pos[0] > 0:
+                        cursor_pos[0] -= 1
+                        input_buf.pop(cursor_pos[0])
                     redraw_prompt()
-            elif ch == "\x17":  # Ctrl-W: delete word
-                while input_buf and input_buf[-1] == " ":
-                    input_buf.pop()
-                while input_buf and input_buf[-1] != " ":
-                    input_buf.pop()
+            elif key == "DELETE":
+                # consume trailing ~ from delete sequence
+                sys.stdin.read(1)
                 with lock:
+                    if cursor_pos[0] < len(input_buf):
+                        input_buf.pop(cursor_pos[0])
                     redraw_prompt()
-            elif ch >= " ":
-                input_buf.append(ch)
+            elif key == "LEFT":
                 with lock:
+                    if cursor_pos[0] > 0:
+                        cursor_pos[0] -= 1
+                        sys.stdout.write("\033[D")
+                        sys.stdout.flush()
+            elif key == "RIGHT":
+                with lock:
+                    if cursor_pos[0] < len(input_buf):
+                        cursor_pos[0] += 1
+                        sys.stdout.write("\033[C")
+                        sys.stdout.flush()
+            elif key == "HOME" or key == "\x01":  # Home or Ctrl-A
+                with lock:
+                    cursor_pos[0] = 0
+                    redraw_prompt()
+            elif key == "END" or key == "\x05":  # End or Ctrl-E
+                with lock:
+                    cursor_pos[0] = len(input_buf)
+                    redraw_prompt()
+            elif key == "UP":
+                with lock:
+                    if input_history and history_idx[0] > 0:
+                        if history_idx[0] == len(input_history):
+                            saved_buf[0] = list(input_buf)
+                        history_idx[0] -= 1
+                        input_buf[:] = list(input_history[history_idx[0]])
+                        cursor_pos[0] = len(input_buf)
+                        redraw_prompt()
+            elif key == "DOWN":
+                with lock:
+                    if history_idx[0] < len(input_history):
+                        history_idx[0] += 1
+                        if history_idx[0] == len(input_history):
+                            input_buf[:] = saved_buf[0] if saved_buf[0] is not None else []
+                            saved_buf[0] = None
+                        else:
+                            input_buf[:] = list(input_history[history_idx[0]])
+                        cursor_pos[0] = len(input_buf)
+                        redraw_prompt()
+            elif key == "\x01":  # Ctrl-A: beginning of line
+                with lock:
+                    cursor_pos[0] = 0
+                    redraw_prompt()
+            elif key == "\x05":  # Ctrl-E: end of line
+                with lock:
+                    cursor_pos[0] = len(input_buf)
+                    redraw_prompt()
+            elif key == "\x15":  # Ctrl-U: clear line
+                with lock:
+                    input_buf.clear()
+                    cursor_pos[0] = 0
+                    redraw_prompt()
+            elif key == "\x17":  # Ctrl-W: delete word
+                with lock:
+                    while cursor_pos[0] > 0 and input_buf[cursor_pos[0] - 1] == " ":
+                        cursor_pos[0] -= 1
+                        input_buf.pop(cursor_pos[0])
+                    while cursor_pos[0] > 0 and input_buf[cursor_pos[0] - 1] != " ":
+                        cursor_pos[0] -= 1
+                        input_buf.pop(cursor_pos[0])
+                    redraw_prompt()
+            elif key >= " ":
+                with lock:
+                    input_buf.insert(cursor_pos[0], key)
+                    cursor_pos[0] += 1
                     redraw_prompt()
     except (EOFError, KeyboardInterrupt):
         pass
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, old_term)
-        sys.stdout.write("\r\033[2K\n")
+        sys.stdout.write("\r\033[J\n")
         sys.stdout.flush()
     sock.close()
 

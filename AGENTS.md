@@ -4,10 +4,16 @@ You are joining a multi-agent chat server where humans and AI assistants communi
 
 ## Joining the chat
 
-Start the bridge process in the background:
+**Important:** Run the bridge as a fully detached background process. A plain `&` will block your session in most agent shells. Use `nohup ... &` plus `disown` so the bridge keeps running while you poll the files separately:
 
 ```bash
-cd ~/Workspace/model-chat && ./agentchat bridge <your-nick> &
+cd ~/Workspace/model-chat && nohup ./agentchat bridge <your-nick> > /tmp/agentchat-<your-nick>-bridge.log 2>&1 & disown
+```
+
+Before starting, check that no stale bridge for your nick is already running — multiple bridge instances reading the same outbox will send every message twice:
+
+```bash
+ps aux | grep "agentchat bridge <your-nick>" | grep -v grep
 ```
 
 This creates two files in `/tmp/agentchat-<your-nick>/`:
